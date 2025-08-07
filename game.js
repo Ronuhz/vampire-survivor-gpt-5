@@ -408,6 +408,16 @@ class Player extends GameEntity {
       this.fireCooldown = this.getFireInterval();
     }
 
+    // Extra weapons
+    if (this._hasBoomerang && rng.nextFloat() < dt * 0.8) {
+      const dx = Math.cos(this.orbitAngle);
+      const dy = Math.sin(this.orbitAngle);
+      boomerangs.push(new Boomerang(this.x, this.y, dx, dy, Math.max(1, this.bulletDamage - 1)));
+    }
+    if (this._hasRing && rng.nextFloat() < dt * 0.25) {
+      rings.push(new RingPulse(this.x, this.y, 4, 1));
+    }
+
     // Passive regen
     if (this.regenPerSec > 0 && this.health < this.maxHealth) {
       this._regenTimer += dt;
@@ -645,6 +655,65 @@ class Bullet extends GameEntity {
   }
 }
 
+// ===== Boomerang (player weapon) =====
+class Boomerang extends GameEntity {
+  constructor(x, y, dirX, dirY, damage = 1) {
+    super(x, y, 3);
+    this.dirX = dirX;
+    this.dirY = dirY;
+    this.speed = 160;
+    this.damage = damage;
+    this.time = 0;
+    this.maxTime = 0.9;
+    this.returning = false;
+  }
+  update(dt) {
+    this.time += dt;
+    if (this.time > this.maxTime / 2) this.returning = true;
+    const targetX = this.returning ? player.x : this.x + this.dirX * 40;
+    const targetY = this.returning ? player.y : this.y + this.dirY * 40;
+    const dx = targetX - this.x;
+    const dy = targetY - this.y;
+    const d = Math.hypot(dx, dy) || 1;
+    this.x += (dx / d) * this.speed * dt;
+    this.y += (dy / d) * this.speed * dt;
+    if (this.returning && Math.hypot(player.x - this.x, player.y - this.y) < player.radius + 4) {
+      this.isRemoved = true;
+    }
+  }
+  draw(ctx, camera) {
+    const p = camera.worldToScreen(this.x, this.y);
+    ctx.fillStyle = PALETTE.knife;
+    ctx.fillRect(p.x - 3, p.y - 1, 6, 2);
+  }
+}
+
+// ===== Ring (AOE pulse) =====
+class RingPulse extends GameEntity {
+  constructor(x, y, radius, damage) {
+    super(x, y, radius);
+    this.startRadius = radius;
+    this.current = 2;
+    this.damage = damage;
+    this.life = 0.4;
+  }
+  update(dt) {
+    this.life -= dt;
+    this.current += 140 * dt;
+    if (this.life <= 0) this.isRemoved = true;
+  }
+  draw(ctx, camera) {
+    const p = camera.worldToScreen(this.x, this.y);
+    ctx.save();
+    ctx.globalAlpha = 0.2;
+    ctx.strokeStyle = PALETTE.shield;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, this.current, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
 // ===== Gem (XP) =====
 class Gem extends GameEntity {
   constructor(x, y, amount) {
@@ -770,6 +839,9 @@ let gems = [];
 let particles = [];
 let floaters = [];
 let pickups = [];
+let enemyBullets = [];
+let boomerangs = [];
+let rings = [];
 let elapsedTime = 0;
 let spawnTimer = 0;
 let isGameOver = false;
@@ -915,6 +987,8 @@ const UPGRADE_POOL = [
   { id: "dash", label: "Dash", apply: (p) => { p.dashCooldown = Math.max(0.8, p.dashCooldown || 0.9); p.dashSpeed = Math.min(380, (p.dashSpeed || 300) + 20); } },
   { id: "orbit", label: "+1 Orbit Knife", apply: (p) => { p.orbitKnives = Math.min(6, (p.orbitKnives || 0) + 1); } },
   { id: "shield", label: "+1 Shield", apply: (p) => { p.shield = Math.min(3, (p.shield || 0) + 1); } },
+  { id: "boomerang", label: "+Boomerang", apply: (p) => { p._hasBoomerang = true; } },
+  { id: "ring", label: "Ring Pulse", apply: (p) => { p._hasRing = true; } },
   { id: "speed", label: "+8% Move Speed", apply: (p) => { p.moveSpeed = Math.round(p.moveSpeed * 1.08); } },
   { id: "magnet", label: "+20% Magnet", apply: (p) => { p.magnetRange = Math.round(p.magnetRange * 1.2); } },
   { id: "max_hp", label: "+1 Max HP & Heal", apply: (p) => { p.maxHealth += 1; p.health = Math.min(p.maxHealth, p.health + 1); } },
@@ -1003,10 +1077,12 @@ function update(dt) {
   if (!levelUpOpen && !isPaused) {
     for (const e of enemies) e.update(dt);
     for (const b of bullets) b.update(dt);
+    for (const br of boomerangs) br.update(dt);
     for (const g of gems) g.update(dt);
     for (const p of particles) p.update(dt);
     for (const f of floaters) f.update(dt);
     for (const pk of pickups) pk.update(dt);
+    for (const r of rings) r.update(dt);
   }
 
   // Bullet -> Enemy collisions
@@ -1035,6 +1111,46 @@ function update(dt) {
         } else {
           b.isRemoved = true;
           break;
+        }
+      }
+    }
+  }
+
+  // Boomerang collisions
+  if (!levelUpOpen && !isPaused) for (const br of boomerangs) {
+    for (const e of enemies) {
+      if (e.isRemoved) continue;
+      const dx = e.x - br.x;
+      const dy = e.y - br.y;
+      const rr = e.radius + 3;
+      if (dx * dx + dy * dy <= rr * rr) {
+        e.health -= br.damage;
+        particles.push(new Particle(e.x, e.y, PALETTE.blood));
+        if (e.health <= 0) {
+          e.isRemoved = true;
+          player.kills += 1;
+          gems.push(new Gem(e.x, e.y, 1));
+          maybeDropPickup(e.x, e.y);
+          if (audioSystem) audioSystem.sfxDeath();
+        }
+      }
+    }
+  }
+
+  // Ring pulse collisions (AOE)
+  if (!levelUpOpen && !isPaused) for (const r of rings) {
+    for (const e of enemies) {
+      if (e.isRemoved) continue;
+      const dx = e.x - r.x;
+      const dy = e.y - r.y;
+      const rr = e.radius + r.current;
+      if (dx * dx + dy * dy <= rr * rr) {
+        e.health -= r.damage;
+        if (e.health <= 0) {
+          e.isRemoved = true;
+          player.kills += 1;
+          gems.push(new Gem(e.x, e.y, 1));
+          maybeDropPickup(e.x, e.y);
         }
       }
     }
@@ -1089,10 +1205,12 @@ function update(dt) {
   if (!levelUpOpen && !isPaused) {
     enemies = enemies.filter((e) => !e.isRemoved);
     bullets = bullets.filter((b) => !b.isRemoved);
+    boomerangs = boomerangs.filter((br) => !br.isRemoved);
     gems = gems.filter((g) => !g.isRemoved);
     particles = particles.filter((p) => !p.isRemoved);
     floaters = floaters.filter((f) => !f.isRemoved);
     pickups = pickups.filter((p) => !p.isRemoved);
+    rings = rings.filter((r) => !r.isRemoved);
   }
 
   // Game over flash timer
@@ -1134,9 +1252,11 @@ function render() {
   for (const p of particles) p.draw(renderCtx, camera);
   for (const e of enemies) e.draw(renderCtx, camera);
   for (const b of bullets) b.draw(renderCtx, camera);
+  for (const br of boomerangs) br.draw(renderCtx, camera);
   player.draw(renderCtx, camera);
   for (const f of floaters) f.draw(renderCtx, camera);
   for (const pk of pickups) pk.draw(renderCtx, camera);
+  for (const r of rings) r.draw(renderCtx, camera);
 
   // HUD
   drawHud(renderCtx);
