@@ -67,6 +67,7 @@ const PALETTE = {
   grass2: "#204020",
   path: "#1a231a",
   shadow: "#00000055",
+  outline: "#040404",
   playerCloak: "#7b3f00",
   playerAccent: "#f0e0c0",
   playerBody: "#c6b089",
@@ -75,9 +76,12 @@ const PALETTE = {
   enemyEye: "#f73535",
   bullet: "#d8d8d8",
   xp: "#3dd14a",
+  xpBig: "#6cff69",
   hud: "#e8e6e3",
   blood: "#7a0f1a",
   gold: "#f7c948",
+  shield: "#76c7ff",
+  knife: "#cdd9e5",
 };
 
 // ===== Audio =====
@@ -94,6 +98,9 @@ class AudioSystem {
     this.sfx.connect(this.master);
     this.noiseBuffer = this._createNoiseBuffer();
     this.muted = false;
+    this.musicGain = null;
+    this.musicOscs = [];
+    this.musicOn = true;
   }
   _createNoiseBuffer() {
     const buffer = this.ctx.createBuffer(1, this.ctx.sampleRate * 0.3, this.ctx.sampleRate);
@@ -141,14 +148,52 @@ class AudioSystem {
     setTimeout(() => this.playBeep({ freq: base * 1.25, type: "square", duration: 0.05, volume: 0.25 }), 60);
     setTimeout(() => this.playBeep({ freq: base * 1.5, type: "square", duration: 0.06, volume: 0.28 }), 120);
   }
+  startMusic() {
+    if (!this.musicOn) return;
+    if (this.musicGain) return;
+    this.musicGain = this.ctx.createGain();
+    this.musicGain.gain.value = 0.06;
+    this.musicGain.connect(this.master);
+    const baseFreqs = [110, 146.83, 196]; // A minor-ish
+    for (let i = 0; i < baseFreqs.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.value = baseFreqs[i];
+      const lfo = this.ctx.createOscillator();
+      lfo.type = "sine";
+      lfo.frequency.value = 0.05 + i * 0.03;
+      const lfoGain = this.ctx.createGain();
+      lfoGain.gain.value = 2 + i; // vibrato depth
+      lfo.connect(lfoGain).connect(osc.frequency);
+      osc.connect(this.musicGain);
+      osc.start();
+      lfo.start();
+      this.musicOscs.push({ osc, lfo });
+    }
+  }
+  stopMusic() {
+    if (!this.musicGain) return;
+    for (const o of this.musicOscs) {
+      try { o.osc.stop(); o.lfo.stop(); } catch (_) {}
+    }
+    this.musicOscs = [];
+    try { this.musicGain.disconnect(); } catch (_) {}
+    this.musicGain = null;
+  }
+  toggleMusic() {
+    this.musicOn = !this.musicOn;
+    if (this.musicOn) this.startMusic(); else this.stopMusic();
+  }
 }
 function initAudio() {
   if (audioSystem) {
     if (audioSystem.ctx.state === "suspended") audioSystem.ctx.resume().catch(() => {});
+    audioSystem.startMusic();
     return;
   }
   try {
     audioSystem = new AudioSystem();
+    audioSystem.startMusic();
   } catch (_) {
     // No-op; audio optional
   }
@@ -159,7 +204,7 @@ class InputController {
   constructor() {
     this.keysDown = new Set();
     this.justPressed = new Set();
-    this.blockDefault = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"]);
+    this.blockDefault = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", " "]);
     window.addEventListener("keydown", (e) => {
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
       if (!this.keysDown.has(key)) this.justPressed.add(key);
@@ -293,15 +338,34 @@ class Player extends GameEntity {
     this.magnetRange = 80;
     this.auraRadius = 0; // garlic aura radius
     this.auraDamage = 0;
-    this.auraTick = 0.25;
+    this.auraTick = 0.2;
     this._auraTimer = 0;
     this.regenPerSec = 0.05;
     this._regenTimer = 0;
+    this.coins = 0;
+    // New abilities
+    this.dashCooldown = 0;
+    this.dashDuration = 0;
+    this.dashSpeed = 300;
+    this.dashInvuln = 0;
+    this.orbitKnives = 0; // number of knives
+    this.orbitAngle = 0;
+    this.shield = 0; // temporary shield charges
   }
   update(dt) {
     const move = input.getMovementVector();
-    this.x += move.x * this.moveSpeed * dt;
-    this.y += move.y * this.moveSpeed * dt;
+    // Dash handling
+    if (this.dashCooldown > 0) this.dashCooldown -= dt;
+    if (this.dashInvuln > 0) this.dashInvuln -= dt;
+    if (this.dashDuration > 0) {
+      const dashFactor = Math.min(1, this.dashDuration / 0.12);
+      this.x += move.x * this.dashSpeed * dashFactor * dt;
+      this.y += move.y * this.dashSpeed * dashFactor * dt;
+      this.dashDuration -= dt;
+    } else {
+      this.x += move.x * this.moveSpeed * dt;
+      this.y += move.y * this.moveSpeed * dt;
+    }
     if (move.x !== 0 || move.y !== 0) {
       this.lastAimX = move.x;
       this.lastAimY = move.y;
@@ -309,6 +373,13 @@ class Player extends GameEntity {
 
     if (this.invulnerabilityTimer > 0) this.invulnerabilityTimer -= dt;
     if (this.fireCooldown > 0) this.fireCooldown -= dt;
+    // Trigger dash with Space
+    if ((input.wasPressed(" ") || input.wasPressed("Space")) && this.dashCooldown <= 0) {
+      this.dashDuration = 0.18;
+      this.dashCooldown = 1.0;
+      this.dashInvuln = 0.2;
+      addScreenShake(2);
+    }
 
     if (this.fireCooldown <= 0 && enemies.length > 0) {
       const target = findNearestEnemy(this.x, this.y);
@@ -329,7 +400,9 @@ class Player extends GameEntity {
         const ang = baseAngle + t * spread;
         const dx = Math.cos(ang);
         const dy = Math.sin(ang);
-        spawnBullet(this.x + dx * (this.radius + 2), this.y + dy * (this.radius + 2), dx, dy, this.bulletDamage);
+        const b = new Bullet(this.x + dx * (this.radius + 2), this.y + dy * (this.radius + 2), dx, dy, this.bulletDamage);
+        if (this._pierceBonus) b.pierce = this._pierceBonus;
+        bullets.push(b);
       }
       if (audioSystem) audioSystem.sfxShoot();
       this.fireCooldown = this.getFireInterval();
@@ -370,9 +443,19 @@ class Player extends GameEntity {
         if (hitAny && audioSystem) audioSystem.sfxHit();
       }
     }
+    // Orbit knives rotation
+    if (this.orbitKnives > 0) {
+      this.orbitAngle += dt * 2.2;
+    }
   }
   takeDamage(dmg) {
     if (this.invulnerabilityTimer > 0 || isGameOver) return;
+    if (this.dashInvuln > 0) return;
+    if (this.shield > 0) {
+      this.shield -= 1;
+      addScreenShake(2);
+      return;
+    }
     this.health -= dmg;
     this.invulnerabilityTimer = 0.7;
     addScreenShake(4);
@@ -403,9 +486,14 @@ class Player extends GameEntity {
     ctx.fillRect(p.x - 4, p.y + 3, 9, 3);
 
     // Body (cloak + body)
-    ctx.fillStyle = PALETTE.playerCloak; // cloak
+    // Outline
+    ctx.fillStyle = PALETTE.outline;
+    ctx.fillRect(p.x - 6, p.y - 9, 12, 14);
+    // Cloak
+    ctx.fillStyle = PALETTE.playerCloak;
     ctx.fillRect(p.x - 5, p.y - 8, 10, 12);
-    ctx.fillStyle = PALETTE.playerBody; // inner
+    // Inner body
+    ctx.fillStyle = PALETTE.playerBody;
     ctx.fillRect(p.x - 3, p.y - 6, 6, 8);
     // Face highlight
     ctx.fillStyle = PALETTE.playerAccent;
@@ -425,12 +513,32 @@ class Player extends GameEntity {
     // Aura circle
     if (this.auraRadius > 0) {
       ctx.save();
-      ctx.globalAlpha = 0.12;
-      ctx.strokeStyle = PALETTE.xp;
+      ctx.globalAlpha = 0.1;
+      ctx.fillStyle = "#3dd14a";
       ctx.beginPath();
       ctx.arc(p.x, p.y, this.auraRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    // Shield
+    if (this.shield > 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.35;
+      ctx.strokeStyle = PALETTE.shield;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
+    }
+    // Orbiting knives
+    if (this.orbitKnives > 0) {
+      for (let i = 0; i < this.orbitKnives; i++) {
+        const ang = this.orbitAngle + (i * Math.PI * 2) / this.orbitKnives;
+        const kx = p.x + Math.cos(ang) * 12;
+        const ky = p.y + Math.sin(ang) * 12;
+        ctx.fillStyle = PALETTE.knife;
+        ctx.fillRect(kx - 2, ky - 1, 4, 2);
+      }
     }
   }
 }
@@ -471,6 +579,8 @@ class Enemy extends GameEntity {
 
     if (this.type === "bat") {
       const flap = Math.sin(elapsedTime * 12 + (this.x + this.y) * 0.05);
+      ctx.fillStyle = PALETTE.outline;
+      ctx.fillRect(p.x - 8, p.y - 5 + Math.round(flap), 16, 5);
       ctx.fillStyle = PALETTE.enemyWing;
       ctx.fillRect(p.x - 7, p.y - 4 + Math.round(flap), 14, 3);
       ctx.fillStyle = PALETTE.enemyBody;
@@ -479,6 +589,8 @@ class Enemy extends GameEntity {
       ctx.fillRect(p.x - 2, p.y - 1, 1, 1);
       ctx.fillRect(p.x + 1, p.y - 1, 1, 1);
     } else if (this.type === "ghoul") {
+      ctx.fillStyle = PALETTE.outline;
+      ctx.fillRect(p.x - 6, p.y - 8, 12, 12);
       ctx.fillStyle = PALETTE.enemyBody;
       ctx.fillRect(p.x - 5, p.y - 7, 10, 10);
       ctx.fillStyle = PALETTE.enemyEye;
@@ -491,11 +603,15 @@ class Enemy extends GameEntity {
       ctx.fillRect(p.x - 4, p.y - 6, 8, 9);
       ctx.restore();
     } else if (this.type === "wolf") {
+      ctx.fillStyle = PALETTE.outline;
+      ctx.fillRect(p.x - 7, p.y - 5, 14, 8);
       ctx.fillStyle = "#5b4b2a";
       ctx.fillRect(p.x - 6, p.y - 4, 12, 6);
       ctx.fillStyle = PALETTE.enemyEye;
       ctx.fillRect(p.x + 3, p.y - 2, 1, 1);
     } else if (this.type === "boss") {
+      ctx.fillStyle = PALETTE.outline;
+      ctx.fillRect(p.x - 10, p.y - 11, 20, 18);
       ctx.fillStyle = "#6d1230";
       ctx.fillRect(p.x - 9, p.y - 10, 18, 16);
       ctx.fillStyle = PALETTE.enemyEye;
@@ -514,6 +630,7 @@ class Bullet extends GameEntity {
     this.speed = 240;
     this.life = 0.9; // seconds
     this.damage = damage;
+    this.pierce = 0;
   }
   update(dt) {
     this.x += this.dirX * this.speed * dt;
@@ -556,10 +673,15 @@ class Gem extends GameEntity {
   }
   draw(ctx, camera) {
     const p = camera.worldToScreen(this.x, this.y);
-    ctx.fillStyle = PALETTE.gold;
-    ctx.fillRect(p.x - 2, p.y - 1, 4, 2);
-    ctx.fillStyle = PALETTE.xp;
-    ctx.fillRect(p.x - 1, p.y - 2, 2, 4);
+    // Outline
+    ctx.fillStyle = PALETTE.outline;
+    ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
+    // Gem body
+    ctx.fillStyle = this.amount >= 3 ? PALETTE.xpBig : PALETTE.xp;
+    ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+    // Shine
+    ctx.fillStyle = "#ffffff88";
+    ctx.fillRect(p.x - 1, p.y - 2, 2, 1);
   }
 }
 
@@ -656,8 +778,15 @@ let levelUpOpen = false;
 let levelUpChoices = [];
 let globalMagnetTimer = 0;
 let screenShake = 0;
+let didRecordGameOver = false;
+let isPaused = false;
+const settings = { vignette: true, dayNight: true, shake: true };
+let bestKills = Number(localStorage.getItem("bestKills") || 0);
+let bestTime = Number(localStorage.getItem("bestTime") || 0);
+let spawnDelayMultiplier = 2.0; // Higher = slower spawns
 
 function addScreenShake(amount) {
+  if (!settings.shake) return;
   screenShake = Math.min(8, screenShake + amount);
 }
 
@@ -782,10 +911,18 @@ const UPGRADE_POOL = [
   { id: "fire_rate", label: "Fire Rate Up", apply: (p) => { p.fireDelayBonus += 0.05; } },
   { id: "projectile", label: "+1 Projectile", apply: (p) => { p.projectileCount += 1; } },
   { id: "damage", label: "+1 Damage", apply: (p) => { p.bulletDamage += 1; } },
+  { id: "pierce", label: "+1 Pierce", apply: (p) => { p._pierceBonus = (p._pierceBonus||0)+1; } },
+  { id: "dash", label: "Dash", apply: (p) => { p.dashCooldown = Math.max(0.8, p.dashCooldown || 0.9); p.dashSpeed = Math.min(380, (p.dashSpeed || 300) + 20); } },
+  { id: "orbit", label: "+1 Orbit Knife", apply: (p) => { p.orbitKnives = Math.min(6, (p.orbitKnives || 0) + 1); } },
+  { id: "shield", label: "+1 Shield", apply: (p) => { p.shield = Math.min(3, (p.shield || 0) + 1); } },
   { id: "speed", label: "+8% Move Speed", apply: (p) => { p.moveSpeed = Math.round(p.moveSpeed * 1.08); } },
   { id: "magnet", label: "+20% Magnet", apply: (p) => { p.magnetRange = Math.round(p.magnetRange * 1.2); } },
   { id: "max_hp", label: "+1 Max HP & Heal", apply: (p) => { p.maxHealth += 1; p.health = Math.min(p.maxHealth, p.health + 1); } },
-  { id: "aura", label: "Garlic Aura", apply: (p) => { p.auraRadius = Math.min(40, (p.auraRadius || 0) + 10); p.auraDamage = Math.max(1, p.auraDamage || 1); } },
+  { id: "aura", label: "Garlic Aura", apply: (p) => {
+      // First pick grants a big radius, further picks add size and damage
+      p.auraRadius = p.auraRadius > 0 ? Math.min(72, p.auraRadius + 12) : 28;
+      p.auraDamage = Math.max(1, (p.auraDamage || 0) + 1);
+    } },
   { id: "regen", label: "+0.2/s Regen", apply: (p) => { p.regenPerSec = Math.round((p.regenPerSec + 0.2) * 10) / 10; } },
 ];
 
@@ -842,16 +979,17 @@ function gameLoop(now) {
 }
 
 function update(dt) {
-  if (!isGameOver && !levelUpOpen) elapsedTime += dt;
+  const doingGameplay = !isGameOver && !levelUpOpen && !isPaused;
+  if (doingGameplay) elapsedTime += dt;
 
   // Camera follows
   camera.follow(player.x, player.y, dt);
 
   // Spawning logic (more frequent over time)
-  spawnTimer -= dt;
-  const spawnInterval = clamp(1.25 - elapsedTime * 0.008, 0.22, 1.4);
-  if (spawnTimer <= 0 && !isGameOver && !levelUpOpen) {
-    const count = 1 + (elapsedTime > 60 ? 1 : 0) + (elapsedTime > 120 ? 1 : 0);
+  if (doingGameplay) spawnTimer -= dt;
+  const spawnInterval = clamp((1.8 - elapsedTime * 0.005) * spawnDelayMultiplier, 0.6, 4.0);
+  if (spawnTimer <= 0 && doingGameplay) {
+    const count = 1 + (elapsedTime > 120 ? 1 : 0) + (elapsedTime > 240 ? 1 : 0);
     for (let i = 0; i < count; i++) spawnEnemyAtEdge();
     spawnTimer = spawnInterval;
   }
@@ -861,8 +999,8 @@ function update(dt) {
   if (screenShake > 0) screenShake = Math.max(0, screenShake - dt * 6);
 
   // Update entities
-  if (!isGameOver && !levelUpOpen) player.update(dt);
-  if (!levelUpOpen) {
+  if (doingGameplay) player.update(dt);
+  if (!levelUpOpen && !isPaused) {
     for (const e of enemies) e.update(dt);
     for (const b of bullets) b.update(dt);
     for (const g of gems) g.update(dt);
@@ -872,7 +1010,7 @@ function update(dt) {
   }
 
   // Bullet -> Enemy collisions
-  if (!levelUpOpen) for (const b of bullets) {
+  if (!levelUpOpen && !isPaused) for (const b of bullets) {
     if (b.isRemoved) continue;
     for (const e of enemies) {
       if (e.isRemoved) continue;
@@ -880,7 +1018,6 @@ function update(dt) {
       const dy = e.y - b.y;
       const rr = e.radius + b.radius;
       if (dx * dx + dy * dy <= rr * rr) {
-        b.isRemoved = true;
         e.health -= b.damage;
         particles.push(new Particle(e.x, e.y, PALETTE.blood));
         floaters.push(new FloatingText(e.x, e.y - 6, `${b.damage}`, "#ffd4a7"));
@@ -893,13 +1030,18 @@ function update(dt) {
           maybeDropPickup(e.x, e.y);
           if (audioSystem) audioSystem.sfxDeath();
         }
-        break;
+        if (b.pierce > 0) {
+          b.pierce -= 1;
+        } else {
+          b.isRemoved = true;
+          break;
+        }
       }
     }
   }
 
   // Enemy -> Player collisions
-  if (!isGameOver && !levelUpOpen) {
+  if (!isGameOver && !levelUpOpen && !isPaused) {
     for (const e of enemies) {
       if (e.isRemoved) continue;
       const dx = e.x - player.x;
@@ -916,7 +1058,7 @@ function update(dt) {
   }
 
   // Player collects gems
-  if (!levelUpOpen) for (const g of gems) {
+  if (!levelUpOpen && !isPaused) for (const g of gems) {
     const dx = g.x - player.x;
     const dy = g.y - player.y;
     const rr = g.radius + player.radius + 1;
@@ -928,7 +1070,7 @@ function update(dt) {
   }
 
   // Player collects pickups
-  if (!levelUpOpen) for (const pk of pickups) {
+  if (!levelUpOpen && !isPaused) for (const pk of pickups) {
     const dx = pk.x - player.x;
     const dy = pk.y - player.y;
     const rr = pk.radius + player.radius + 1;
@@ -944,7 +1086,7 @@ function update(dt) {
   }
 
   // Cleanup
-  if (!levelUpOpen) {
+  if (!levelUpOpen && !isPaused) {
     enemies = enemies.filter((e) => !e.isRemoved);
     bullets = bullets.filter((b) => !b.isRemoved);
     gems = gems.filter((g) => !g.isRemoved);
@@ -969,6 +1111,16 @@ function update(dt) {
     if (audioSystem) audioSystem.toggleMute();
   }
 
+  // Toggle pause (P)
+  if (input.wasPressed("p")) {
+    isPaused = !isPaused;
+  }
+
+  // Toggle visual options
+  if (input.wasPressed("v")) settings.vignette = !settings.vignette;
+  if (input.wasPressed("n")) settings.dayNight = !settings.dayNight;
+  if (input.wasPressed("k")) settings.shake = !settings.shake;
+
   // End of frame: clear edge presses
   input.beginFrame();
 }
@@ -990,24 +1142,28 @@ function render() {
   drawHud(renderCtx);
 
   // Day-night tint
-  const dayPhase = (elapsedTime % 120) / 120;
-  const night = Math.sin(dayPhase * Math.PI * 2) * 0.5 + 0.5;
-  renderCtx.fillStyle = `rgba(20,40,80,${(night * 0.12).toFixed(3)})`;
-  renderCtx.fillRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+  if (settings.dayNight) {
+    const dayPhase = (elapsedTime % 120) / 120;
+    const night = Math.sin(dayPhase * Math.PI * 2) * 0.5 + 0.5;
+    renderCtx.fillStyle = `rgba(20,40,80,${(night * 0.12).toFixed(3)})`;
+    renderCtx.fillRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+  }
 
   // Vignette
-  const grad = renderCtx.createRadialGradient(
-    BASE_WIDTH / 2,
-    BASE_HEIGHT / 2,
-    40,
-    BASE_WIDTH / 2,
-    BASE_HEIGHT / 2,
-    140
-  );
-  grad.addColorStop(0, "rgba(0,0,0,0)");
-  grad.addColorStop(1, "rgba(0,0,0,0.25)");
-  renderCtx.fillStyle = grad;
-  renderCtx.fillRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+  if (settings.vignette) {
+    const grad = renderCtx.createRadialGradient(
+      BASE_WIDTH / 2,
+      BASE_HEIGHT / 2,
+      40,
+      BASE_WIDTH / 2,
+      BASE_HEIGHT / 2,
+      140
+    );
+    grad.addColorStop(0, "rgba(0,0,0,0)");
+    grad.addColorStop(1, "rgba(0,0,0,0.25)");
+    renderCtx.fillStyle = grad;
+    renderCtx.fillRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+  }
 
   // Game Over overlay
   if (isGameOver) {

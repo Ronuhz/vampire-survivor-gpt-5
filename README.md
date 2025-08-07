@@ -14,6 +14,9 @@ Tiny pixel‑art survival game inspired by Vampire Survivors. Pure HTML5 Canvas,
 - R: restart after death
  - 1/2/3: choose upgrade on level-up
  - M: mute/unmute SFX
+ - P: pause
+ - V/N/K: toggle vignette / day-night / shake
+ - Music auto-plays after first key press; use system volume to adjust
 
 ### Notes
 - Canvas renders at 320x180 and scales up with crisp pixel edges.
